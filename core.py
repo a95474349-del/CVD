@@ -5,7 +5,10 @@ from collections import deque
 
 import websockets
 
+from config import cfg
+
 log = logging.getLogger("core")
+HIST_LEN = max(400, int(3900 / max(cfg.sweep_secs, 1)))
 STABLE = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "AEUR", "USDE", "XUSD",
           "PYUSD", "USD1", "EURI", "UST", "RLUSD"}
 
@@ -14,14 +17,16 @@ def ok_symbol(s: str) -> bool:
     if not s.endswith("USDT"):
         return False
     b = s[:-4]
-    return bool(b) and b.isascii() and b not in STABLE and not b.endswith(("DOWN", "BULL", "BEAR"))
+    if not b or not b.isascii() or b in STABLE or b.endswith(("DOWN", "BULL", "BEAR")):
+        return False
+    return b not in cfg.exclude and b.removeprefix("1000") not in cfg.exclude
 
 
 class Coin:
     __slots__ = ("hist", "price", "q24", "avg_min", "ret1h", "rv5")
 
     def __init__(self):
-        self.hist = deque(maxlen=720)   # (ts, precio, vol24h) cada ~10s = 2h
+        self.hist = deque(maxlen=HIST_LEN)
         self.price = 0.0
         self.q24 = 0.0
         self.avg_min = 0.0
@@ -29,11 +34,11 @@ class Coin:
         self.rv5 = 1.0
 
 
-COINS: dict[str, Coin] = {}   # clave "S:BTCUSDT" (spot) o "F:BTCUSDT" (futuros)
+COINS: dict[str, Coin] = {}   # clave "F:BTCUSDT" (solo futuros)
 
 
 def find(base: str):
-    for k in (f"S:{base}USDT", f"F:{base}USDT", f"F:1000{base}USDT"):
+    for k in (f"F:{base}USDT", f"F:1000{base}USDT"):
         if k in COINS:
             return COINS[k]
     return None

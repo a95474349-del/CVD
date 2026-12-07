@@ -1,5 +1,6 @@
-"""Barrido de TODOS los pares USDT (spot + futuros) via !miniTicker@arr (1 msg/s).
-Detecta: movimientos anomalos, volumen anomalo sin precio (absorcion), sectores calientes, funding extremo.
+"""Barrido de TODOS los perpetuos USDT de Binance Futures via !miniTicker@arr (1 msg/s).
+Detecta candidatos a SETUP 5m (movimiento + volumen + continuidad) y los pasa a flow.watch()
+para confirmarlos con el flujo de operaciones. Sectores, funding y 'sin precio' son opcionales.
 """
 import asyncio
 import logging
@@ -63,22 +64,19 @@ def sweep_once(now: float):
         if not a60 or not a300 or c.q24 < cfg.min_q24 or c.avg_min <= 0:
             continue
         e1, e5 = c.avg_min * (now - a60[0]) / 60, c.avg_min * (now - a300[0]) / 60
-        rv1 = max(c.q24 - a60[2] + e1, 0) / e1
         c.rv5 = rv5 = max(c.q24 - a300[2] + e5, 0) / e5
         ch1, ch5 = c.price / a60[1] - 1, c.price / a300[1] - 1
-        mkt, sym = k.split(":")
-        tag = "SPOT" if mkt == "S" else "FUT"
-        move = ((abs(ch5) * 100 >= cfg.move_5m and rv5 >= cfg.rvol_5m)
-                or (abs(ch1) * 100 >= cfg.move_1m and rv1 >= cfg.rvol_1m))
-        if move and cool_ok(sym, "move", 900):
-            kind = "PUMP" if ch5 > 0 or ch1 > 0 else "DUMP"
-            notify(f"<b>{kind} {sym}</b> [{tag}] {c.price:g}\n1m {ch1*100:+.2f}% | 5m {ch5*100:+.2f}% | "
-                   f"volumen {rv1:.1f}x (1m) / {rv5:.1f}x (5m) | 24h {fmt(c.q24)}")
-            flow.track(k)
-        elif rv5 >= cfg.stealth_rvol and abs(ch5) * 100 < 1.0 and cool_ok(sym, "stealth", 1800):
-            notify(f"<b>VOLUMEN ANOMALO SIN PRECIO {sym}</b> [{tag}] {c.price:g}\n"
-                   f"{rv5:.1f}x el volumen normal en 5m con precio plano ({ch5*100:+.2f}%): "
-                   f"posible absorcion/acumulacion o distribucion. 24h {fmt(c.q24)}")
+        sym = k.split(":")[1]
+        a5 = abs(ch5) * 100
+
+        setup = (cfg.move_5m <= a5 <= cfg.max_move_5m and rv5 >= cfg.rvol_5m
+                 and ch1 * ch5 > 0 and abs(ch1) * 100 >= cfg.min_move_1m)
+        if setup:
+            flow.watch(k, {"dir": 1 if ch5 > 0 else -1, "price": c.price, "origin": a300[1],
+                           "ch1": ch1, "ch5": ch5, "rv5": rv5, "q24": c.q24})
+        elif cfg.stealth_alerts and rv5 >= cfg.stealth_rvol and a5 < 1.0 and cool_ok(sym, "stealth", 1800):
+            notify(f"<b>VOLUMEN ANOMALO SIN PRECIO {sym}</b> [FUT] {c.price:g}\n"
+                   f"{rv5:.1f}x el volumen normal en 5m con precio plano ({ch5*100:+.2f}%). 24h {fmt(c.q24)}")
             flow.track(k)
 
 
@@ -98,7 +96,6 @@ def theme_check():
         lines = [f"<b>SECTOR CALIENTE: {name}</b> ({len(hits)}/{len(bases)} monedas +{cfg.theme_pct:g}% en 1h)"]
         for b, c in hits:
             lines.append(f"• <b>{b}</b> {c.ret1h*100:+.1f}% 1h | vol {c.rv5:.1f}x | 24h {fmt(c.q24)}")
-        lines.append("\nLa mayoria de rafagas no continua: tamano pequeno y stop corto hasta que confirme.")
         notify("\n".join(lines))
 
 
@@ -109,13 +106,15 @@ async def sweeper():
         try:
             sweep_once(time.time())
             n += 1
-            if n % 6 == 0:
+            if cfg.theme_alerts and n % 6 == 0:
                 theme_check()
         except Exception:
             log.exception("sweep")
 
 
 async def funding_loop():
+    if not cfg.funding_alerts:
+        return
     async with httpx.AsyncClient(timeout=15) as cl:
         while True:
             try:
@@ -129,9 +128,8 @@ async def funding_loop():
                     idx, mk = float(d["indexPrice"]), float(d["markPrice"])
                     prem = (mk / idx - 1) * 100 if idx else 0
                     if (abs(fr) >= cfg.funding_pct or abs(prem) >= 1.0) and cool_ok(s, "funding", 3600):
-                        crowd = "longs saturados (riesgo de long squeeze)" if fr > 0 else \
-                                "shorts saturados (riesgo de short squeeze)"
-                        notify(f"<b>FUNDING EXTREMO {s}</b>: {fr:+.3f}% | prima mark/index {prem:+.2f}%\n{crowd}")
+                        crowd = "longs saturados" if fr > 0 else "shorts saturados"
+                        notify(f"<b>FUNDING EXTREMO {s}</b>: {fr:+.3f}% | prima {prem:+.2f}%\n{crowd}")
             except Exception as e:
                 log.warning("funding fallo: %s", e)
             await asyncio.sleep(60)
@@ -139,7 +137,6 @@ async def funding_loop():
 
 async def market_loop():
     await asyncio.gather(
-        run_ws(f"{cfg.binance_ws}/ws/!miniTicker@arr", make_handler("S")),
         run_ws(f"{cfg.binance_fws}/ws/!miniTicker@arr", make_handler("F")),
         sweeper(), funding_loop(),
     )
